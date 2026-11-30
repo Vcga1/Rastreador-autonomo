@@ -1,8 +1,8 @@
 /*
  * Nodo GPS solar - nRF52840 + RA-02 (SX1278) + NEO-6M
  * ------------------------------------------------------
- * Enciende/lee el GPS, transmite por LoRa un mensaje con ID + posición,
- * y vuelve a dormir. Reintenta cada 3 minutos si no obtiene fix.
+ * Cada 5 minutos: enciende/lee el GPS, obtiene fix, transmite por LoRa
+ * un mensaje con ID + posición, y vuelve a dormir.
  *
  * Requiere la librería TinyGPS++ (Mikal Hart) - instálala desde el
  * Library Manager del Arduino IDE.
@@ -50,8 +50,7 @@ using namespace Adafruit_LittleFS_Namespace;
 #define GPS_POWER_ON   LOW  // ajusta segun tu circuito (activo alto/bajo)
 #define GPS_POWER_OFF  1
 
-#define TX_INTERVAL_MS   (15UL * 60UL * 1000UL)  // intervalo normal: 15 minutos
-#define GPS_RETRY_INTERVAL_MS (3UL * 60UL * 1000UL)  // reintento tras NOFIX
+#define TX_INTERVAL_MS   (15UL * 60UL * 1000UL)  // 5 minutos
 #define GPS_FIX_TIMEOUT_MS  120000UL             // maximo tiempo esperando fix (cold start)
 
 // Protocolo compatible con el receptor ESP32 de referencias.
@@ -175,119 +174,14 @@ void setup() {
 }
 
 void loop() {
-  data_pkt_t packet;
-  bool fixValido = obtenerPosicionGPS(packet);
+  String payload = obtenerPosicionGPS();
+  transmitir(payload);
 
-  if (!persistPacket(packet)) {
-    DBG_PRINTLN("Error: no se pudo guardar la medicion; no se transmite.");
-    delay(fixValido ? TX_INTERVAL_MS : GPS_RETRY_INTERVAL_MS);
-    return;
-  }
-
-  txBuffer[packet.seq % BUF_SIZE] = packet;
-  currentSeq++;
-  if ((uint16_t)(currentSeq - oldestSeq) > BUF_SIZE) oldestSeq++;
-
-  if (!enviarPaquete(packet)) {
-    DBG_PRINTLN("Error al transmitir por LoRa; se conserva en el historial.");
-  }
-  escucharSolicitudes();
-
-  // Reintenta mas seguido mientras no haya fix; vuelve al intervalo normal al obtenerlo.
-  delay(fixValido ? TX_INTERVAL_MS : GPS_RETRY_INTERVAL_MS);
+  // MCU en bajo consumo el resto del ciclo
+  delay(TX_INTERVAL_MS);
 }
 
-uint8_t crc8(const uint8_t *data, size_t length) {
-  uint8_t crc = 0;
-  for (size_t i = 0; i < length; i++) {
-    crc ^= data[i];
-    for (uint8_t bit = 0; bit < 8; bit++) {
-      crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
-    }
-  }
-  return crc;
-}
-
-bool validLogRecord(const log_rec_t &record) {
-  return record.pkt.pkt_type == PKT_DATA
-      && record.pkt.device_id == DEVICE_ID
-      && record.crc == crc8((const uint8_t *)&record.pkt, sizeof(record.pkt));
-}
-
-bool loadHistory() {
-  File file(InternalFS);
-  if (!file.open(LOG_FILE, FILE_O_READ)) {
-    return !InternalFS.exists(LOG_FILE);
-  }
-
-  uint32_t slotCount = file.size() / sizeof(log_rec_t);
-  if (slotCount > LOG_CAPACITY) slotCount = LOG_CAPACITY;
-
-  bool found = false;
-  uint16_t newestSeq = 0;
-  uint16_t newestSlot = 0;
-  for (uint32_t slot = 0; slot < slotCount; slot++) {
-    log_rec_t record;
-    if (file.read(&record, sizeof(record)) != sizeof(record)) break;
-    if (!validLogRecord(record)) continue;
-    if (!found || (int16_t)(record.pkt.seq - newestSeq) > 0) {
-      found = true;
-      newestSeq = record.pkt.seq;
-      newestSlot = (uint16_t)slot;
-    }
-  }
-  file.close();
-
-  if (!found) return true;
-
-  File history(InternalFS);
-  if (!history.open(LOG_FILE, FILE_O_READ)) return false;
-
-  uint16_t maxAge = 0;
-  for (uint32_t slot = 0; slot < slotCount; slot++) {
-    log_rec_t record;
-    if (history.read(&record, sizeof(record)) != sizeof(record)) break;
-    if (!validLogRecord(record)) continue;
-
-    uint16_t age = (uint16_t)(newestSeq - record.pkt.seq);
-    if (age >= BUF_SIZE) continue;
-
-    txBuffer[record.pkt.seq % BUF_SIZE] = record.pkt;
-    if (age > maxAge) maxAge = age;
-  }
-  history.close();
-
-  currentSeq = (uint16_t)(newestSeq + 1);
-  oldestSeq = (uint16_t)(newestSeq - maxAge);
-  logWriteIdx = (uint16_t)((newestSlot + 1) % LOG_CAPACITY);
-  return true;
-}
-
-bool persistPacket(const data_pkt_t &packet) {
-  log_rec_t record;
-  memset(&record, 0xFF, sizeof(record));
-  record.pkt = packet;
-  record.crc = crc8((const uint8_t *)&packet, sizeof(packet));
-
-  File file(InternalFS);
-  if (!file.open(LOG_FILE, FILE_O_WRITE)) return false;
-
-  uint32_t offset = (uint32_t)logWriteIdx * sizeof(log_rec_t);
-  if (!file.seek(offset)) {
-    file.close();
-    return false;
-  }
-
-  size_t written = file.write((const uint8_t *)&record, sizeof(record));
-  file.flush();
-  file.close();
-  if (written != sizeof(record)) return false;
-
-  logWriteIdx = (uint16_t)((logWriteIdx + 1) % LOG_CAPACITY);
-  return true;
-}
-
-bool obtenerPosicionGPS(data_pkt_t &packet) {
+String obtenerPosicionGPS() {
   #ifdef GPS_POWER_PIN
     digitalWrite(GPS_POWER_PIN, GPS_POWER_ON);
     delay(100);  // tiempo de arranque del modulo
@@ -309,11 +203,7 @@ bool obtenerPosicionGPS(data_pkt_t &packet) {
     }
   }
 
-  memset(&packet, 0, sizeof(packet));
-  packet.pkt_type = PKT_DATA;
-  packet.device_id = DEVICE_ID;
-  packet.seq = currentSeq;
-
+  String msg;
   if (fixValido) {
     packet.lat = (int32_t)(gps.location.lat() * 1e7);
     packet.lon = (int32_t)(gps.location.lng() * 1e7);
@@ -349,7 +239,7 @@ bool obtenerPosicionGPS(data_pkt_t &packet) {
     digitalWrite(GPS_POWER_PIN, GPS_POWER_OFF);
   #endif
 
-  return fixValido;
+  return msg;
 }
 
 bool seqInBuffer(uint16_t seq) {
